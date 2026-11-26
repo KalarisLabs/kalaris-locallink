@@ -69,6 +69,7 @@
 import { LocalLink } from './locallink.js';
 
 const $ = id => document.getElementById(id);
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const provider = $('provider'), modelSel = $('model'), statusEl = $('status'), statusText = $('statusText'),
       actions = $('statusActions'), log = $('log'), form = $('form'), input = $('input'), send = $('send');
 
@@ -116,7 +117,7 @@ async function connect() {
   try {
     link = await LocalLink.connect({
       appName: 'Demo chat',
-      onCode: code => setStatus('wait', `Approve this site in the LocalLink window that just opened. Check the code matches: <span class="code">${code}</span>`),
+      onCode: code => setStatus('wait', `Approve this site in the LocalLink window that just opened. Check the code matches: <span class="code">${esc(code)}</span>`),
     });
     await showModels();
   } catch (e) {
@@ -125,7 +126,7 @@ async function connect() {
     if (e.code === 'no_bridge') setStatus('bad', 'LocalLink is not running on this computer. Start it with <code>node bridge/locallink-bridge.mjs</code>, then try again.', retry);
     else if (e.code === 'denied') setStatus('bad', 'You denied access. You can try again in 30 seconds.', retry);
     else if (e.code === 'expired') setStatus('bad', 'The approval request timed out.', retry);
-    else setStatus('bad', e.message, retry);
+    else setStatus('bad', esc(e.message), retry);
   }
 }
 

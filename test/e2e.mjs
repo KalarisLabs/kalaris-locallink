@@ -13,11 +13,12 @@ const B = `http://127.0.0.1:${PORT}`;
 const SITE = 'https://chat.example', OTHER = 'https://evil.example';
 const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'locallink-test-'));
 
-let out = '';
+let out = '', mockOut = '';
 const procs = [
-  spawn(process.execPath, [path.join(here, 'mock-backend.mjs'), BACKEND]),
+  spawn(process.execPath, [path.join(here, 'mock-backend.mjs'), BACKEND], { stdio: ['ignore', 'pipe', 'inherit'] }),
   spawn(process.execPath, [path.join(here, '../bridge/locallink-bridge.mjs'), '--port', PORT, '--no-open', '--data-dir', dataDir, '--backend', `mock=http://127.0.0.1:${BACKEND}`, '--backend', 'down=http://127.0.0.1:9'], { stdio: ['ignore', 'pipe', 'inherit'] }),
 ];
+procs[0].stdout.on('data', d => mockOut += d);
 procs[1].stdout.on('data', d => out += d);
 const cleanup = () => { procs.forEach(p => p.kill()); fs.rmSync(dataDir, { recursive: true, force: true }); };
 
@@ -35,8 +36,9 @@ const form = (fields, origin = B) => req('/approve', { method: 'POST', origin, b
 const rawHost = host => new Promise(resolve => http.get({ host: '127.0.0.1', port: PORT, path: '/.well-known/locallink', headers: { Host: host } }, r => resolve(r.statusCode)));
 
 try {
-  for (let i = 0; i < 50 && !out.includes('listening'); i++) await new Promise(r => setTimeout(r, 100));
-  await new Promise(r => setTimeout(r, 300));
+  for (let i = 0; i < 50 && (!out.includes('listening') || !mockOut.includes('Mock model server')); i++) {
+    await new Promise(r => setTimeout(r, 100));
+  }
 
   // Discovery
   let r = await req('/.well-known/locallink');

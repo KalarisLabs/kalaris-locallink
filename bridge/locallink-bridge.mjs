@@ -37,11 +37,20 @@ const opts = { port: null, open: true, dataDir: path.join(os.homedir(), '.locall
 const positional = [];
 for (let i = 0; i < argv.length; i++) {
   const a = argv[i];
-  if (a === '--port') opts.port = Number(argv[++i]);
-  else if (a === '--no-open') opts.open = false;
-  else if (a === '--data-dir') opts.dataDir = path.resolve(argv[++i]);
-  else if (a === '--backend') {
-    const [name, ...rest] = String(argv[++i]).split('=');
+  if (a === '--port') {
+    const raw = argv[++i];
+    const port = Number(raw);
+    if (!raw || !Number.isInteger(port) || port < 1 || port > 65535) fail('Bad --port value. Use an integer between 1 and 65535.');
+    opts.port = port;
+  } else if (a === '--no-open') opts.open = false;
+  else if (a === '--data-dir') {
+    const dir = argv[++i];
+    if (!dir) fail('Missing value for --data-dir.');
+    opts.dataDir = path.resolve(dir);
+  } else if (a === '--backend') {
+    const raw = argv[++i];
+    if (!raw) fail('Missing value for --backend. Use name=http://host:port');
+    const [name, ...rest] = raw.split('=');
     const url = rest.join('=').replace(/\/+$/, '');
     if (!/^[a-z0-9_-]+$/i.test(name) || !/^https?:\/\//.test(url)) fail(`Bad --backend value. Use name=http://host:port`);
     opts.backends[name] = url;
@@ -194,7 +203,9 @@ async function handlePair(req, res) {
   if (pending.size >= MAX_PENDING) throw new HttpError(429, 'too_many_requests', 'Too many pairing requests are waiting.');
 
   const body = await readJson(req);
-  const appName = typeof body.app_name === 'string' ? body.app_name.slice(0, 64) : '';
+  const appName = typeof body.app_name === 'string'
+    ? body.app_name.replace(/[\r\n\t\x00-\x1f\x7f]/g, ' ').trim().slice(0, 64)
+    : '';
   const n = String(crypto.randomInt(0, 1_000_000)).padStart(6, '0');
   const id = 'pr_' + crypto.randomBytes(16).toString('hex');
   const p = {
@@ -230,7 +241,7 @@ async function handleChat(req, res, grant) {
   if (!base) throw new HttpError(404, 'model_not_found', 'Unknown model.');
 
   const abort = new AbortController();
-  res.on('close', () => abort.abort());
+  res.on('close', () => { if (!res.writableEnded) abort.abort(); });
   let upstream;
   try {
     upstream = await fetch(`${base}/v1/chat/completions`, {
