@@ -1,14 +1,42 @@
-// A stand-in for Ollama / LM Studio: an OpenAI-compatible server with two fake models.
+// A stand-in for Ollama / LM Studio: an OpenAI-compatible server with fake chat & embedding models.
 // node test/mock-backend.mjs [port]   (default 9911)
 import http from 'node:http';
 
 const port = Number(process.argv[2]) || 9911;
-const MODELS = ['echo-small', 'echo-large'];
+const MODELS = [
+  { id: 'echo-small', context_length: 8192 },
+  { id: 'echo-large', context_length: 32768 },
+  { id: 'nomic-embed-mock', context_length: 2048 },
+];
+
+function fakeVector(text) {
+  const dim = 8;
+  const vec = new Array(dim).fill(0);
+  const s = String(text || '');
+  for (let i = 0; i < s.length; i++) vec[i % dim] += (s.charCodeAt(i) % 31) + 1;
+  const norm = Math.hypot(...vec) || 1;
+  return vec.map(v => Math.round((v / norm) * 10000) / 10000);
+}
 
 http.createServer(async (req, res) => {
   if (req.url === '/v1/models') {
     res.writeHead(200, { 'Content-Type': 'application/json' });
-    return res.end(JSON.stringify({ object: 'list', data: MODELS.map(id => ({ id, object: 'model' })) }));
+    return res.end(JSON.stringify({
+      object: 'list',
+      data: MODELS.map(m => ({ id: m.id, object: 'model', context_length: m.context_length })),
+    }));
+  }
+  if (req.url === '/v1/embeddings' && req.method === 'POST') {
+    let raw = '';
+    for await (const c of req) raw += c;
+    const body = JSON.parse(raw);
+    const inputs = Array.isArray(body.input) ? body.input : [body.input];
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    return res.end(JSON.stringify({
+      object: 'list',
+      model: body.model,
+      data: inputs.map((text, index) => ({ object: 'embedding', index, embedding: fakeVector(text) })),
+    }));
   }
   if (req.url === '/v1/chat/completions' && req.method === 'POST') {
     let raw = '';

@@ -2,11 +2,13 @@
 
 [![test](https://github.com/KalarisLabs/kalaris-locallink/actions/workflows/test.yml/badge.svg)](https://github.com/KalarisLabs/kalaris-locallink/actions/workflows/test.yml)
 
-**LocalLink** is a minimal, zero-dependency protocol (`v0.1`) that lets any website use AI models running on the visitor's own computer — Ollama, LM Studio, llama.cpp, Jan, or any OpenAI-compatible local server — with explicit per-site consent.
+**LocalLink (`v0.2`)** is a minimal, zero-dependency protocol that lets any website use AI models running on the visitor's own computer — Ollama, LM Studio, llama.cpp, Jan, vLLM, or any OpenAI-compatible local server — with explicit per-site consent.
 
-Prompts and replies travel directly between the browser tab and `127.0.0.1` on the visitor's machine, never through a third-party server.
+Prompts, inputs, embeddings, and replies travel directly between the browser tab and `127.0.0.1` on the visitor's machine, never through a third-party server.
 
-> **Live web app using LocalLink:** [Derivative](https://mcnoob12.github.io/derivative/)
+- **Protocol spec:** [`SPEC.md`](./SPEC.md) (`v0.2`)
+- **Technical whitepaper:** [`WHITEPAPER.md`](./WHITEPAPER.md)
+- **Live web app using LocalLink:** [Derivative](https://mcnoob12.github.io/derivative/)
 
 ## How it works
 
@@ -15,12 +17,12 @@ Browser tab (https://site.example)
    │  LocalLink SDK (CORS + Private Network Access + Bearer token)
    ▼
 LocalLink Bridge (http://127.0.0.1:7465)
-   │  Per-origin consent & model allow-list
+   │  Per-origin consent, model allow-list, chat & embeddings proxy
    ▼
 Local Model Backends (Ollama :11434, LM Studio :1234, llama.cpp :8080, Jan :1337)
 ```
 
-1. **Discovery** — The site probes `http://127.0.0.1:7465` (with fallbacks `7466`, `7467`) at `/.well-known/locallink`. Unpaired sites learn only that a bridge is installed — never which models or hardware are present.
+1. **Discovery** — The site probes `http://127.0.0.1:7465` (with fallbacks `7466`, `7467`) at `/.well-known/locallink`. Unpaired sites learn only that a bridge is installed and its protocol version/capabilities — never which models or hardware are present.
 2. **Pairing** — On a user click, the site requests pairing and displays a 6-digit verification code. The bridge opens an approval tab on its own origin showing the site's `Origin`, the code, and a checklist of local models.
 3. **Grant** — Clicking **Allow** issues an origin-bound bearer token stored hashed in `~/.locallink/grants.json`. Returning visitors reconnect silently via `LocalLink.resume()`.
 
@@ -28,9 +30,10 @@ Local Model Backends (Ollama :11434, LM Studio :1234, llama.cpp :8080, Jan :1337
 
 | Path | Description |
 | --- | --- |
-| [`SPEC.md`](./SPEC.md) | LocalLink protocol specification (`v0.1`) |
+| [`SPEC.md`](./SPEC.md) | LocalLink protocol specification (`v0.2`) |
+| [`WHITEPAPER.md`](./WHITEPAPER.md) | Architecture, threat model, case study, and ecosystem whitepaper |
 | [`bridge/locallink-bridge.mjs`](./bridge/locallink-bridge.mjs) | Reference loopback bridge (zero dependencies, Node 18+) |
-| [`sdk/locallink.js`](./sdk/locallink.js) | Zero-dependency browser ES module SDK |
+| [`sdk/locallink.js`](./sdk/locallink.js) | Zero-dependency browser ES module SDK (`v0.2`) |
 | [`demo/`](./demo/) | Standalone local demo chat site (`node demo/serve.mjs`) |
 | [`test/`](./test/) | End-to-end protocol test suite and mock OpenAI-compatible backend |
 
@@ -50,7 +53,7 @@ Requires **Node 18+**. No `npm install` needed.
 ### Without a local model server (mock backend)
 
 ```bash
-# Terminal 1 — mock OpenAI-compatible server on 127.0.0.1:9911
+# Terminal 1 — mock OpenAI-compatible server on 127.0.0.1:9911 (chat + embeddings)
 node test/mock-backend.mjs
 
 # Terminal 2 — bridge pointed at the mock server
@@ -74,6 +77,7 @@ node bridge/locallink-bridge.mjs revoke <origin>
 | `--backend <name>=<url>` | Add a custom OpenAI-compatible backend (repeatable). Overrides default backends when specified. |
 | `--no-open` | Print the approval URL to stdout instead of opening a browser tab automatically. |
 | `--data-dir <path>` | Directory for `grants.json`. Defaults to `~/.locallink`. |
+| `--allow-origin <origin>` | **Dev/test only:** auto-approve pairing requests from one explicit secure origin without opening an approval tab. |
 | `grants` | List all origins currently granted access and their allowed models. |
 | `revoke <origin>` | Revoke a site's access immediately (e.g. `revoke https://example.com`). |
 
@@ -95,23 +99,35 @@ if (!link) {
   });
 }
 
-// List granted models: [{ id: 'ollama/llama3.2:3b', backend: 'ollama', name: 'llama3.2:3b' }]
+// List granted models with v0.2 metadata:
+// [{ id, backend, name, capabilities: ['chat'|'embeddings'|'vision'], context_length, max_parallel }]
 const models = await link.models();
+const chatModel = models.find(m => m.capabilities.includes('chat'));
+const embedModel = models.find(m => m.capabilities.includes('embeddings'));
 
-// Streaming chat completion (supports AbortSignal)
+// Streaming chat completion (supports AbortSignal and timeout ms)
 const controller = new AbortController();
 for await (const chunk of link.chat(
-  { model: models[0].id, messages: [{ role: 'user', content: 'Hello!' }] },
-  { signal: controller.signal }
+  { model: chatModel.id, messages: [{ role: 'user', content: 'Hello!' }] },
+  { signal: controller.signal, timeout: 60_000 }
 )) {
   appendToUI(chunk);
 }
 
 // Non-streaming completion (full OpenAI-compatible response object)
 const res = await link.complete(
-  { model: models[0].id, temperature: 0.2, messages },
-  { signal: controller.signal }
+  { model: chatModel.id, temperature: 0.2, messages },
+  { signal: controller.signal, timeout: 60_000 }
 );
+
+// Vector embeddings (OpenAI Embeddings API format, new in v0.2)
+if (embedModel) {
+  const emb = await link.embed({
+    model: embedModel.id,
+    input: ['First concept', 'Second concept'],
+  });
+  console.log(emb.data[0].embedding);
+}
 
 // Revoke this site's own grant
 await link.disconnect();
@@ -119,13 +135,15 @@ await link.disconnect();
 
 ### Methods & exports
 
-- `PROTOCOL_VERSION` — `'0.1'`.
+- `PROTOCOL_VERSION` — `'0.2'`.
 - `LocalLink.discover({ ports = [7465, 7466, 7467], timeout = 1500 })` — Probes ports in parallel and resolves to the first responding bridge URL (in port order), or `null`.
+- `LocalLink.probe({ ports, timeout })` — Like `discover()`, returning `{ base, protocol, version, capabilities, bridge }` or `null`.
 - `LocalLink.resume(discoverOptions)` — Reuses a stored token from `localStorage` if still valid; returns `LocalLink | null`.
 - `LocalLink.connect({ appName, onCode, signal, ...discoverOptions })` — Resumes or starts interactive pairing; resolves to `LocalLink`.
-- `link.models()` — Returns the array of granted models (`{ id, backend, name }`).
-- `link.chat(request, { signal })` — Async generator yielding streamed text deltas.
-- `link.complete(request, { signal })` — Resolves to the OpenAI-style chat completion JSON response.
+- `link.models()` — Returns granted models with `capabilities`, `context_length`, and `max_parallel`.
+- `link.chat(request, { signal, timeout })` — Async generator yielding streamed text deltas.
+- `link.complete(request, { signal, timeout })` — Resolves to the OpenAI-style chat completion JSON response.
+- `link.embed(request, { signal, timeout })` — Resolves to the OpenAI-style embeddings JSON response.
 - `link.disconnect()` — Revokes the grant on the bridge and clears `localStorage`.
 
 ### Common `LocalLinkError.code` values
@@ -146,15 +164,6 @@ await link.disconnect();
 - Browsers treat `http://127.0.0.1` as a potentially trustworthy origin, allowing public `https://` sites (such as GitHub Pages) to fetch the local bridge without mixed-content blocking.
 - The bridge sends `Access-Control-Allow-Private-Network: true` on `OPTIONS` preflights. Chromium-based browsers may show a one-time local-network permission prompt before the LocalLink approval tab.
 - Grants are scoped strictly to the exact `Origin` (`https://example.com`, `http://localhost:8000`, etc.).
-
-## Security model
-
-- **Per-origin grants** — Tokens are bound to the browser-enforced `Origin` header and stored as SHA-256 hashes.
-- **No self-approval** — The approval page is served on the bridge's own origin with `X-Frame-Options: DENY`, strict CSP, no CORS headers, and same-origin `POST` enforcement.
-- **DNS rebinding defense** — Requests with unexpected `Host` headers are rejected with `403 bad_host`.
-- **No fingerprinting** — `/.well-known/locallink` reveals no model or hardware details before consent.
-
-See [`SPEC.md`](./SPEC.md) for the full protocol specification.
 
 ## Test
 

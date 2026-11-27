@@ -1,10 +1,10 @@
-# LocalLink Protocol — v0.1 (draft)
+# LocalLink Protocol — v0.2 (draft)
 
 LocalLink lets a website use AI models running on the visitor's own computer.
 The visitor picks "Local model" on the site, approves the site once, and the
-site can then list the local models and run chat completions against them.
-Prompts and responses travel only between the browser tab and the visitor's
-machine.
+site can then list local models, run chat completions, and generate vector
+embeddings against them. Prompts, inputs, and responses travel only between the
+browser tab and the visitor's machine.
 
 ## 1. Roles
 
@@ -12,7 +12,7 @@ machine.
 |---|---|
 | **Site** | A web page that wants to use local models. Identified by its origin (`https://example.com`). |
 | **Bridge** | A small program on the visitor's computer that speaks LocalLink on a loopback port. |
-| **Backend** | A local model server (Ollama, LM Studio, llama.cpp, Jan, …) that exposes an OpenAI-compatible API. The bridge talks to backends; sites never do. |
+| **Backend** | A local model server (Ollama, LM Studio, llama.cpp, Jan, vLLM, …) that exposes an OpenAI-compatible API. The bridge talks to backends; sites never do. |
 
 Sites cannot talk to backends directly in a safe, uniform way: backends differ
 in ports, most do not send CORS headers, and none ask the user which sites may
@@ -22,7 +22,8 @@ correct browser headers, and per-site consent.
 ## 2. Transport
 
 - HTTP/1.1 on `127.0.0.1`, default port **7465**. A bridge that cannot bind
-  7465 uses 7466 or 7467. Sites probe these three ports in order.
+  7465 uses 7466 or 7467. Sites probe these three ports (in parallel or in order)
+  and prefer the lowest responding port.
 - All bodies are JSON (`application/json`), except streamed completions, which
   are `text/event-stream`.
 - The bridge MUST bind to loopback only.
@@ -61,17 +62,20 @@ No authentication. Response:
 ```json
 {
   "protocol": "locallink",
-  "version": "0.1",
-  "bridge": { "name": "locallink-bridge", "version": "0.1.0" }
+  "version": "0.2",
+  "capabilities": ["chat", "embeddings"],
+  "bridge": { "name": "locallink-bridge", "version": "0.2.0" }
 }
 ```
 
-The response MUST NOT reveal model names, backend names, hardware, or anything
-else that differs between users beyond the bridge build. An unpaired site
-learns only "a LocalLink bridge is present".
+`capabilities` lists the protocol-level endpoints implemented by this bridge build
+(not which models are installed). The response MUST NOT reveal model names,
+backend names, hardware, or anything else that differs between users beyond the
+bridge build. An unpaired site learns only "a LocalLink bridge is present and
+speaks version X".
 
 A site treats a network error on all three ports as "no bridge installed" and
-SHOULD show the visitor how to install one.
+SHOULD show the visitor how to install or start one.
 
 ## 4. Pairing
 
@@ -86,12 +90,13 @@ POST /locallink/v1/pair
 { "app_name": "Example Chat" }
 ```
 
-`app_name` is optional, at most 64 characters, and is display text only. The
-bridge identifies the site by the `Origin` header, never by `app_name`.
+`app_name` is optional, at most 64 characters (control characters stripped), and
+is display text only. The bridge identifies the site by the `Origin` header,
+never by `app_name`.
 
 The bridge MUST refuse (`403 origin_not_allowed`) when `Origin` is missing,
 is `null`, or is not a secure context origin (`https://…`, or `http://` on
-`localhost` / `127.0.0.1`).
+`localhost` / `127.0.0.1` / `[::1]`).
 
 Response `201`:
 
@@ -119,6 +124,10 @@ default browser. Requirements on such a prompt:
 - The approval `POST` is accepted only when its `Origin` is the bridge's own.
 - The page forbids framing (`X-Frame-Options: DENY`).
 - Approval endpoints send no CORS headers.
+
+For automated testing and local development, a bridge MAY offer an explicit
+opt-in CLI flag (`--allow-origin <origin>`) that auto-approves pairing requests
+from that single secure origin. It MUST NOT be enabled by default.
 
 ### 4.3 Limits
 
@@ -175,7 +184,24 @@ GET /locallink/v1/models
 {
   "object": "list",
   "data": [
-    { "id": "ollama/llama3.2:3b", "object": "model", "backend": "ollama", "name": "llama3.2:3b" }
+    {
+      "id": "ollama/llama3.2:3b",
+      "object": "model",
+      "backend": "ollama",
+      "name": "llama3.2:3b",
+      "capabilities": ["chat"],
+      "context_length": 8192,
+      "max_parallel": 1
+    },
+    {
+      "id": "ollama/nomic-embed-text",
+      "object": "model",
+      "backend": "ollama",
+      "name": "nomic-embed-text",
+      "capabilities": ["embeddings"],
+      "context_length": 2048,
+      "max_parallel": 1
+    }
   ]
 }
 ```
@@ -183,6 +209,11 @@ GET /locallink/v1/models
 Model ids are `<backend>/<backend's own id>`. Only models covered by the grant
 are listed. A backend that is not running contributes nothing; an empty list is
 a valid response.
+
+Metadata fields added in `v0.2` (backward-compatible with `v0.1` clients):
+- `capabilities`: non-empty array of strings (`"chat"`, `"embeddings"`, `"vision"`).
+- `context_length`: integer context window in tokens when reported by the backend, otherwise `null`.
+- `max_parallel`: positive integer concurrency hint (defaults to `1` for local single-GPU backends) so sites can size request fan-out without saturating the visitor's machine.
 
 ### 5.3 Chat completion
 
@@ -192,12 +223,48 @@ POST /locallink/v1/chat/completions
 
 The request and response bodies follow the OpenAI Chat Completions format,
 including `"stream": true` with server-sent events terminated by
-`data: [DONE]`. `model` is a LocalLink model id from 5.2. The bridge forwards
-the body to the backend unchanged apart from rewriting `model`.
+`data: [DONE]`. `model` is a LocalLink model id from 5.2.
+
+The bridge forwards the request body to `${backend}/v1/chat/completions`
+unchanged apart from rewriting `model`. Optional OpenAI fields such as
+`response_format`, `temperature`, `max_tokens`, and `tools` are passed through
+verbatim; actual support depends on the underlying backend. If the browser
+aborts or closes the connection before completion, the bridge SHOULD abort the
+upstream backend request.
 
 Requesting a model outside the grant is `403 model_not_allowed`. An unknown
 model or backend is `404 model_not_found`. A backend that cannot be reached is
 `502 backend_unavailable`.
+
+### 5.4 Embeddings (new in v0.2)
+
+```
+POST /locallink/v1/embeddings
+```
+
+The request and response bodies follow the OpenAI Embeddings API format:
+
+```json
+// Request
+{
+  "model": "ollama/nomic-embed-text",
+  "input": ["First text", "Second text"]
+}
+
+// Response
+{
+  "object": "list",
+  "model": "nomic-embed-text",
+  "data": [
+    { "object": "embedding", "index": 0, "embedding": [0.012, -0.045, ...] },
+    { "object": "embedding", "index": 1, "embedding": [-0.031, 0.088, ...] }
+  ]
+}
+```
+
+`model` is a LocalLink model id from 5.2. The bridge enforces the same origin,
+token, and per-model grant checks as 5.3, rewrites `model` to strip the
+`<backend>/` prefix, and forwards the body to `${backend}/v1/embeddings`.
 
 ## 6. Errors
 
@@ -219,12 +286,13 @@ Every non-2xx response has this body:
 
 ## 7. Security model
 
-**What a site can do without consent:** learn that a bridge is installed, and
-cause one approval prompt per 30 seconds.
+**What a site can do without consent:** learn that a bridge is installed and its
+protocol version/capabilities, and cause one approval prompt per 30 seconds.
 
-**What a paired site can do:** list and run the models in its grant, which
-costs the visitor compute and power. It cannot read files, see other sites'
-conversations, reach models outside its grant, or pull/delete models.
+**What a paired site can do:** list and run the models in its grant (chat and
+embeddings), which costs the visitor compute and power. It cannot read files,
+see other sites' conversations, reach models outside its grant, or pull/delete
+models.
 
 **Threats and mitigations**
 
@@ -253,8 +321,7 @@ at the bridge at any time.
 - Browsers that block loopback requests from public sites entirely cannot use
   LocalLink; a site sees this as "no bridge installed".
 
-## 9. Not in v0.1
+## 9. Not in v0.2
 
-Embeddings, image input beyond what the backend accepts through the chat
-format, tool-calling guarantees, per-site rate or token limits, model
-download/management, and non-loopback (LAN) bridges.
+Tool-calling guarantees beyond backend pass-through, per-site rate or token
+quotas, model download/management, and non-loopback (LAN) bridges.

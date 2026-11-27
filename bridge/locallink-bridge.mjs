@@ -1,12 +1,12 @@
 #!/usr/bin/env node
-// LocalLink bridge — reference implementation of SPEC.md v0.1.
+// LocalLink bridge — reference implementation of SPEC.md v0.2.
 // Zero dependencies. Requires Node 18+.
 //
 //   node locallink-bridge.mjs                 start the bridge
 //   node locallink-bridge.mjs grants          list sites that have access
 //   node locallink-bridge.mjs revoke <origin> remove a site's access
 //
-// Options: --port <n>  --backend <name>=<url> (repeatable)  --no-open  --data-dir <path>
+// Options: --port <n>  --backend <name>=<url> (repeatable)  --no-open  --data-dir <path>  --allow-origin <origin>
 
 import http from 'node:http';
 import crypto from 'node:crypto';
@@ -16,7 +16,9 @@ import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { Readable } from 'node:stream';
 
-const VERSION = '0.1.0';
+const VERSION = '0.2.0';
+const PROTOCOL_VERSION = '0.2';
+const BRIDGE_CAPABILITIES = ['chat', 'embeddings'];
 const PORTS = [7465, 7466, 7467];
 const PAIR_TTL_MS = 120_000;
 const DENY_COOLDOWN_MS = 30_000;
@@ -33,7 +35,13 @@ const DEFAULT_BACKENDS = {
 // ---------- CLI ----------
 
 const argv = process.argv.slice(2);
-const opts = { port: null, open: true, dataDir: path.join(os.homedir(), '.locallink'), backends: {} };
+const opts = {
+  port: null,
+  open: true,
+  dataDir: path.join(os.homedir(), '.locallink'),
+  backends: {},
+  allowOrigin: null,
+};
 const positional = [];
 for (let i = 0; i < argv.length; i++) {
   const a = argv[i];
@@ -47,6 +55,10 @@ for (let i = 0; i < argv.length; i++) {
     const dir = argv[++i];
     if (!dir) fail('Missing value for --data-dir.');
     opts.dataDir = path.resolve(dir);
+  } else if (a === '--allow-origin') {
+    const origin = argv[++i];
+    if (!origin || !secureOrigin(origin)) fail('Bad --allow-origin value. Use an https:// or http://localhost[:port] origin.');
+    opts.allowOrigin = origin;
   } else if (a === '--backend') {
     const raw = argv[++i];
     if (!raw) fail('Missing value for --backend. Use name=http://host:port');
@@ -109,14 +121,44 @@ function sweep() {
 
 // ---------- Backends ----------
 
+const EMBED_RE = /(?:^|[/._-])(embed|embedding|bge|e5|gte|minilm|snowflake-arctic-embed)/i;
+
+function inferCapabilities(m) {
+  if (Array.isArray(m.capabilities) && m.capabilities.length) {
+    return m.capabilities.filter(c => typeof c === 'string');
+  }
+  if (m.type === 'embeddings' || EMBED_RE.test(m.id)) return ['embeddings'];
+  const caps = ['chat'];
+  if (m.vision === true || /vision|vl\b|llava/i.test(m.id)) caps.push('vision');
+  return caps;
+}
+
+function normalizeModel(backendName, m) {
+  const ctx = Number.isInteger(m.context_length) ? m.context_length
+    : Number.isInteger(m.max_model_len) ? m.max_model_len
+    : Number.isInteger(m.max_context_length) ? m.max_context_length
+    : null;
+  const maxParallel = Number.isInteger(m.max_parallel) && m.max_parallel > 0 ? m.max_parallel : 1;
+  return {
+    id: `${backendName}/${m.id}`,
+    object: 'model',
+    backend: backendName,
+    name: m.id,
+    capabilities: inferCapabilities(m),
+    context_length: ctx,
+    max_parallel: maxParallel,
+  };
+}
+
 async function listModels() {
   const lists = await Promise.all(Object.entries(backends).map(async ([name, url]) => {
     try {
       const r = await fetch(`${url}/v1/models`, { signal: AbortSignal.timeout(1500) });
       if (!r.ok) return [];
       const body = await r.json();
-      return (body.data || []).filter(m => m && typeof m.id === 'string')
-        .map(m => ({ id: `${name}/${m.id}`, object: 'model', backend: name, name: m.id }));
+      return (body.data || [])
+        .filter(m => m && typeof m.id === 'string')
+        .map(m => normalizeModel(name, m));
     } catch { return []; }
   }));
   return lists.flat();
@@ -188,6 +230,14 @@ function openInBrowser(url) {
   try { spawn(cmd, args, { stdio: 'ignore', detached: true }).on('error', () => {}).unref(); } catch {}
 }
 
+function issueGrant(origin, appName, models) {
+  const token = 'll_' + crypto.randomBytes(32).toString('base64url');
+  const grants = loadGrants().filter(g => g.origin !== origin);
+  grants.push({ hash: sha256(token), origin, app_name: appName, models, created: new Date().toISOString() });
+  saveGrants(grants);
+  return token;
+}
+
 // ---------- Site endpoints ----------
 
 async function handlePair(req, res) {
@@ -213,8 +263,16 @@ async function handlePair(req, res) {
     secret: crypto.randomBytes(24).toString('base64url'),
     expires: Date.now() + PAIR_TTL_MS, status: 'pending', token: null,
   };
-  pending.set(id, p);
 
+  if (opts.allowOrigin && origin === opts.allowOrigin) {
+    p.token = issueGrant(origin, appName, 'all');
+    p.status = 'approved';
+    pending.set(id, p);
+    console.log(`Auto-approved ${origin} (--allow-origin)`);
+    return json(res, 201, { request_id: id, code: p.code, expires_in: PAIR_TTL_MS / 1000 });
+  }
+
+  pending.set(id, p);
   const url = `${selfOrigin}/approve?k=${p.secret}`;
   console.log(`\nPairing request from ${origin}  (code ${p.code})\n  Approve or deny: ${url}`);
   if (opts.open) openInBrowser(url);
@@ -231,7 +289,7 @@ function handlePairPoll(req, res, id) {
   json(res, 200, { status: 'pending' });
 }
 
-async function handleChat(req, res, grant) {
+async function proxyModelEndpoint(req, res, grant, upstreamPath) {
   const body = await readJson(req);
   const model = body.model;
   if (typeof model !== 'string' || !model.includes('/')) throw new HttpError(404, 'model_not_found', 'Unknown model.');
@@ -244,7 +302,7 @@ async function handleChat(req, res, grant) {
   res.on('close', () => { if (!res.writableEnded) abort.abort(); });
   let upstream;
   try {
-    upstream = await fetch(`${base}/v1/chat/completions`, {
+    upstream = await fetch(`${base}${upstreamPath}`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ ...body, model: model.slice(slash + 1) }),
@@ -302,7 +360,7 @@ async function handleApprovePage(req, res, url) {
   if (!p) return page(res, 404, '<h1>Request not found</h1><p>It expired or was already answered. Go back to the site and try again.</p>');
   const models = await listModels();
   const list = models.length
-    ? models.map(m => `<label><input type="checkbox" name="model" value="${esc(m.id)}" checked> ${esc(m.id)}</label>`).join('')
+    ? models.map(m => `<label><input type="checkbox" name="model" value="${esc(m.id)}" checked> ${esc(m.id)} <small>(${esc(m.capabilities.join(', '))})</small></label>`).join('')
     : '<small>No models found right now. Start Ollama or LM Studio; this site will see models as they appear.</small>';
   page(res, 200, `<h1>Let this site use your local models?</h1>
 <div class="origin">${esc(p.origin)}</div>
@@ -328,10 +386,7 @@ async function handleApprovePost(req, res) {
     return page(res, 200, `<h1>Denied</h1><p>${esc(p.origin)} was not given access. You can close this tab.</p>`);
   }
   const models = form.get('future') ? 'all' : form.getAll('model');
-  const token = 'll_' + crypto.randomBytes(32).toString('base64url');
-  const grants = loadGrants().filter(g => g.origin !== p.origin);
-  grants.push({ hash: sha256(token), origin: p.origin, app_name: p.appName, models, created: new Date().toISOString() });
-  saveGrants(grants);
+  const token = issueGrant(p.origin, p.appName, models);
   p.status = 'approved'; p.token = token;
   console.log(`Approved ${p.origin} (${models === 'all' ? 'all models' : models.length + ' models'})`);
   page(res, 200, `<h1>Connected</h1><p>${esc(p.origin)} can now use ${models === 'all' ? 'your local models' : 'the models you selected'}. You can close this tab and go back to the site.</p>
@@ -367,7 +422,12 @@ async function route(req, res) {
   }
 
   if (p === '/.well-known/locallink' && req.method === 'GET') {
-    return json(res, 200, { protocol: 'locallink', version: '0.1', bridge: { name: 'locallink-bridge', version: VERSION } });
+    return json(res, 200, {
+      protocol: 'locallink',
+      version: PROTOCOL_VERSION,
+      capabilities: BRIDGE_CAPABILITIES,
+      bridge: { name: 'locallink-bridge', version: VERSION },
+    });
   }
   if (p === '/locallink/v1/pair' && req.method === 'POST') return handlePair(req, res);
   const poll = /^\/locallink\/v1\/pair\/(pr_[0-9a-f]+)$/.exec(p);
@@ -386,7 +446,10 @@ async function route(req, res) {
     return json(res, 200, { object: 'list', data: (await listModels()).filter(m => allowed(grant, m.id)) });
   }
   if (p === '/locallink/v1/chat/completions' && req.method === 'POST') {
-    return handleChat(req, res, authenticate(req));
+    return proxyModelEndpoint(req, res, authenticate(req), '/v1/chat/completions');
+  }
+  if (p === '/locallink/v1/embeddings' && req.method === 'POST') {
+    return proxyModelEndpoint(req, res, authenticate(req), '/v1/embeddings');
   }
   throw new HttpError(404, 'not_found', 'Not found.');
 }
@@ -410,9 +473,10 @@ function listen(ports) {
     selfOrigin = `http://127.0.0.1:${port}`;
     selfOrigins = [selfOrigin, `http://localhost:${port}`];
     allowedHosts = [`127.0.0.1:${port}`, `localhost:${port}`];
-    console.log(`LocalLink bridge ${VERSION} listening on ${selfOrigin}`);
+    console.log(`LocalLink bridge ${VERSION} (protocol v${PROTOCOL_VERSION}) listening on ${selfOrigin}`);
+    if (opts.allowOrigin) console.log(`WARNING: --allow-origin enabled for ${opts.allowOrigin} (dev/test mode)`);
     console.log('Backends: ' + Object.entries(backends).map(([n, u]) => `${n} (${u})`).join(', '));
-    listModels().then(m => console.log(m.length ? `Models available: ${m.map(x => x.id).join(', ')}` : 'No models found yet. Start Ollama, LM Studio, or another OpenAI-compatible server.'));
+    listModels().then(m => console.log(m.length ? `Models available: ${m.map(x => `${x.id} [${x.capabilities.join(',')}]`).join(', ')}` : 'No models found yet. Start Ollama, LM Studio, or another OpenAI-compatible server.'));
   });
 }
 listen(opts.port ? [opts.port] : PORTS);
